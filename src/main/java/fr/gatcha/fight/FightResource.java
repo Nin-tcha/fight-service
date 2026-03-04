@@ -1,6 +1,7 @@
 package fr.gatcha.fight;
 
 import fr.gatcha.common.client.AuthClient;
+import fr.gatcha.common.client.StaminaClient;
 import fr.gatcha.common.events.FightResultEvent;
 import fr.gatcha.fight.client.MonsterClient;
 import fr.gatcha.fight.client.PlayerClient;
@@ -27,6 +28,8 @@ public class FightResource {
 
     private static final Logger LOG = Logger.getLogger(FightResource.class);
 
+    public static final int STAMINA_COST = 10;
+
     @Inject
     @RestClient
     AuthClient authClient;
@@ -38,6 +41,10 @@ public class FightResource {
     @Inject
     @RestClient
     MonsterClient monsterClient;
+
+    @Inject
+    @RestClient
+    StaminaClient staminaClient;
 
     @Inject
     BattleEngine battleEngine;
@@ -103,6 +110,23 @@ public class FightResource {
 
         if (myUsername.equals(opponentName)) return Response.status(400).entity("Pas d'auto-attaque !").build();
 
+        // Consume stamina before proceeding
+        try {
+            staminaClient.consume(Map.of(
+                    "username", myUsername,
+                    "amount", STAMINA_COST,
+                    "reason", "FIGHT"
+            ));
+            LOG.info("Stamina consumed for fight: " + myUsername + " -" + STAMINA_COST);
+        } catch (Exception e) {
+            LOG.warn("Stamina check failed for fight: " + myUsername + ": " + e.getMessage());
+            return Response.status(409).entity(Map.of(
+                    "error", "Not enough stamina",
+                    "required", STAMINA_COST,
+                    "message", "You need " + STAMINA_COST + " stamina to start a fight!"
+            )).build();
+        }
+
         List<Long> myTeamIds = playerClient.getTeam(myUsername);
         List<Long> oppTeamIds = playerClient.getTeam(opponentName);
 
@@ -136,6 +160,8 @@ public class FightResource {
         LeaderboardEntry postFightB = LeaderboardEntry.findById(opponentName);
         history.playerAEloAfter = postFightA != null ? postFightA.elo : 0;
         history.playerBEloAfter = postFightB != null ? postFightB.elo : 0;
+        history.monsterAId = myTeamIds.get(0);
+        history.monsterBId = oppTeamIds.get(0);
         history.persist();
 
         /**
@@ -152,11 +178,18 @@ public class FightResource {
         double xpReward = 50.0 + (150.0 * (1.0 - expectedWinChance));
         
         List<Long> winnerTeamIds = result.winner().equals(myUsername) ? myTeamIds : oppTeamIds;
+        List<Long> loserTeamIds = result.winner().equals(myUsername) ? oppTeamIds : myTeamIds;
+        String loser = result.winner().equals(myUsername) ? opponentName : myUsername;
+
+        double loserXpReward = xpReward * 0.10;
 
         FightResultEvent event = new FightResultEvent(
                 result.winner(),
                 winnerTeamIds,
-                xpReward
+                xpReward,
+                loser,
+                loserTeamIds,
+                loserXpReward
         );
 
         fightResultEmitter.send(event);
@@ -283,7 +316,9 @@ public class FightResource {
         
         return Response.ok(Map.of(
             "original", history,
-            "replay", result
+            "replay", result,
+            "monsterA", monstersA.get(0),
+            "monsterB", monstersB.get(0)
         )).build();
     }
 

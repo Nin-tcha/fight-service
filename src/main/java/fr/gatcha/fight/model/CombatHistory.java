@@ -21,4 +21,7 @@ public class CombatHistory extends PanacheEntity {
 
     public int playerAEloAfter;
     public int playerBEloAfter;
+
+    public Long monsterAId;
+    public Long monsterBId;
 }

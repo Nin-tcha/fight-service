@@ -1,6 +1,7 @@
 package fr.gatcha.fight.engine;
 
 import fr.gatcha.fight.model.CombatEvent;
+import fr.gatcha.common.model.Element;
 import jakarta.enterprise.context.ApplicationScoped;
 
 import java.util.*;
@@ -29,14 +30,14 @@ public class BattleEngine {
             attack(first, second, events, turn, random);
             if (!second.isAlive()) {
                 winner = first.owner;
-                events.add(CombatEvent.ko(turn, second.name));
+                events.add(CombatEvent.ko(turn, second.name, second.owner));
                 break;
             }
 
             attack(second, first, events, turn, random);
             if (!first.isAlive()) {
                 winner = second.owner;
-                events.add(CombatEvent.ko(turn, first.name));
+                events.add(CombatEvent.ko(turn, first.name, first.owner));
                 break;
             }
 
@@ -44,7 +45,7 @@ public class BattleEngine {
         }
 
         if (winner == null) {
-            winner = playerA;
+            winner = monsterA.currentHp >= monsterB.currentHp ? playerA : playerB;
         }
 
         events.add(CombatEvent.victory(winner));
@@ -60,10 +61,14 @@ public class BattleEngine {
                 .orElse(null);
 
         if (selectedSkill == null) {
+            events.add(CombatEvent.skip(turn, attacker.name, attacker.owner));
+            attacker.currentCooldowns.replaceAll((k, v) -> Math.max(0, v - 1));
             return;
         }
 
-        events.add(CombatEvent.skillUse(turn, attacker.name, selectedSkill.name, defender.name));
+        String skillElementName = selectedSkill.element != null ? selectedSkill.element.name() : null;
+
+        events.add(CombatEvent.skillUse(turn, attacker.name, attacker.owner, selectedSkill.name, skillElementName, defender.name, defender.owner));
 
         attacker.currentCooldowns.put(selectedSkill.name, selectedSkill.cooldown);
 
@@ -81,24 +86,51 @@ public class BattleEngine {
         
         int totalRawDamage = baseDmg + statDmg;
 
+        // Elemental Effectiveness
+        double elementMultiplier = 1.0;
+        String effectiveness = "NORMAL";
+        
+        if (selectedSkill.element != null && defender.element != null) {
+            elementMultiplier = getEffectivenessMultiplier(selectedSkill.element, defender.element);
+            if (elementMultiplier > 1.0) effectiveness = "STRONG";
+            else if (elementMultiplier < 1.0) effectiveness = "WEAK";
+        }
+
         double reduction = defender.def / (defender.def + 100.0);
-        int finalDamage = (int) (totalRawDamage * (1.0 - reduction));
+        int finalDamage = (int) (totalRawDamage * (1.0 - reduction) * elementMultiplier);
 
         if (finalDamage < 1) finalDamage = 1;
 
         int hpBefore = defender.currentHp;
         defender.currentHp -= finalDamage;
 
-        events.add(CombatEvent.damage(turn, attacker.name, defender.name,
-                baseDmg, statDmg, finalDamage, hpBefore, defender.currentHp));
+        events.add(CombatEvent.damage(turn, attacker.name, attacker.owner, defender.name, defender.owner,
+                baseDmg, statDmg, finalDamage, hpBefore, defender.currentHp, effectiveness, skillElementName));
 
         attacker.currentCooldowns.replaceAll((k, v) -> Math.max(0, v - 1));
+    }
+
+    private double getEffectivenessMultiplier(Element skillElement, Element defenderElement) {
+        // RPS: EAU > FEU > VENT > TERRE > EAU
+        if (skillElement == Element.EAU && defenderElement == Element.FEU) return 1.5;
+        if (skillElement == Element.FEU && defenderElement == Element.VENT) return 1.5;
+        if (skillElement == Element.VENT && defenderElement == Element.TERRE) return 1.5;
+        if (skillElement == Element.TERRE && defenderElement == Element.EAU) return 1.5;
+
+        // Inverse: WEAK
+        if (skillElement == Element.FEU && defenderElement == Element.EAU) return 0.5;
+        if (skillElement == Element.VENT && defenderElement == Element.FEU) return 0.5;
+        if (skillElement == Element.TERRE && defenderElement == Element.VENT) return 0.5;
+        if (skillElement == Element.EAU && defenderElement == Element.TERRE) return 0.5;
+
+        return 1.0;
     }
 
     private static class Fighter {
         String owner;
         String name;
         int level;
+        Element element;
 
         int currentHp;
         int maxHp;
@@ -112,6 +144,13 @@ public class BattleEngine {
         Fighter(String owner, Map<String, Object> data) {
             this.owner = owner;
             this.level = (int) data.get("level");
+            
+            Object elementVal = data.get("element");
+            if (elementVal instanceof String) {
+                this.element = Element.valueOf((String) elementVal);
+            } else if (elementVal instanceof Element) {
+                this.element = (Element) elementVal;
+            }
 
             this.currentHp = (int) data.get("hp");
             this.maxHp = (int) data.get("hp");
@@ -119,22 +158,34 @@ public class BattleEngine {
             this.def = (int) data.get("def");
             this.speed = (int) data.get("vit");
 
-            Map<String, Object> definition = (Map<String, Object>) data.get("definition");
-            this.name = (String) definition.get("name");
+            this.name = (String) data.get("name");
 
-            List<Map<String, Object>> rawSkills = (List<Map<String, Object>>) definition.get("skills");
+            List<Map<String, Object>> rawSkills = (List<Map<String, Object>>) data.get("skills");
 
             if (rawSkills != null) {
                 for (Map<String, Object> s : rawSkills) {
                     SkillDTO dto = new SkillDTO();
                     dto.name = (String) s.get("name");
-                    dto.priority = (int) s.get("priority");
+                    
+                    int skillNum = (int) s.get("skillNumber");
+                    dto.priority = skillNum * 10;
                     dto.cooldown = (int) s.get("cooldown");
 
-                    dto.baseAmount = ((Number) s.get("baseAmount")).intValue();
-                    dto.levelRatio = ((Number) s.get("levelRatio")).doubleValue();
-                    dto.statMultiplier = ((Number) s.get("statMultiplier")).doubleValue();
+                    int baseDamage = ((Number) s.get("baseDamage")).intValue();
+                    double scalingRatio = ((Number) s.get("scalingRatio")).doubleValue();
+                    int upgradeLevel = s.containsKey("upgradeLevel") ? ((Number) s.get("upgradeLevel")).intValue() : 0;
+
+                    dto.baseAmount = baseDamage + (upgradeLevel * 10);
+                    dto.levelRatio = 0.0; 
+                    dto.statMultiplier = scalingRatio * (1.0 + upgradeLevel * 0.1);
                     dto.scalingStat = (String) s.get("scalingStat");
+                    
+                    Object skillElementVal = s.get("element");
+                    if (skillElementVal instanceof String) {
+                        dto.element = Element.valueOf((String) skillElementVal);
+                    } else if (skillElementVal instanceof Element) {
+                        dto.element = (Element) skillElementVal;
+                    }
 
                     this.skills.add(dto);
                 }
