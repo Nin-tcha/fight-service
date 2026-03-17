@@ -1,7 +1,6 @@
 package fr.gatcha.fight;
 
 import fr.gatcha.common.client.AuthClient;
-import fr.gatcha.common.client.StaminaClient;
 import fr.gatcha.fight.client.MonsterClient;
 import fr.gatcha.fight.client.PlayerClient;
 import fr.gatcha.fight.model.CombatHistory;
@@ -20,8 +19,6 @@ import java.util.Map;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.*;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.Mockito.when;
 
 @QuarkusTest
@@ -40,10 +37,6 @@ class FightResourceTest {
     @RestClient
     MonsterClient monsterClient;
 
-    @InjectMock
-    @RestClient
-    StaminaClient staminaClient;
-
     private static final String TOKEN = "test-token";
     private static final String PLAYER_A = "playerA";
     private static final String PLAYER_B = "playerB";
@@ -54,11 +47,8 @@ class FightResourceTest {
         CombatHistory.deleteAll();
         LeaderboardEntry.deleteAll();
 
-        // Mock auth: any token → returns PLAYER_A
+        // Mock auth: any token -> returns PLAYER_A
         when(authClient.validate(any())).thenReturn(Map.of("username", PLAYER_A));
-
-        // Mock stamina: always allow consumption
-        when(staminaClient.consume(anyMap())).thenReturn(Map.of("success", true, "remainingStamina", 90));
     }
 
     // ========================
@@ -134,6 +124,21 @@ class FightResourceTest {
             .get("/fight/history")
         .then()
             .statusCode(401);
+    }
+
+    @Test
+    @Order(6)
+    void testHistory_excludesNonCompletedFights() {
+        seedCombatHistory(); // seeds 2 COMPLETED fights
+        seedPendingFight();  // seeds 1 PENDING_STAMINA fight
+
+        given()
+            .header("Authorization", TOKEN)
+        .when()
+            .get("/fight/history?limit=10")
+        .then()
+            .statusCode(200)
+            .body("$", hasSize(2)); // only COMPLETED fights returned
     }
 
     // ============================
@@ -242,18 +247,12 @@ class FightResourceTest {
     }
 
     // ============================
-    // POST /fight/start Tests
+    // POST /fight/start Tests (now async — returns 202)
     // ============================
 
     @Test
     @Order(20)
-    void testStartFight_persistsMonsterIds() {
-        // No leaderboard pre-creation needed — updateElo() calls findOrCreate()
-        when(playerClient.getTeam(PLAYER_A)).thenReturn(List.of(100L));
-        when(playerClient.getTeam(PLAYER_B)).thenReturn(List.of(200L));
-        when(monsterClient.getBatch(List.of(100L))).thenReturn(List.of(createTestMonster("Dragon", 500, 100, 50, 80)));
-        when(monsterClient.getBatch(List.of(200L))).thenReturn(List.of(createTestMonster("Serpent", 450, 90, 60, 75)));
-
+    void testStartFight_returns202WithPendingStamina() {
         given()
             .header("Authorization", TOKEN)
             .contentType(ContentType.JSON)
@@ -261,19 +260,37 @@ class FightResourceTest {
         .when()
             .post("/fight/start")
         .then()
-            .statusCode(200)
-            .body("winner", notNullValue())
-            .body("events", not(empty()));
-
-        // Verify monster IDs were persisted in the combat history
-        CombatHistory history = CombatHistory.find("playerA = ?1", PLAYER_A).firstResult();
-        Assertions.assertNotNull(history, "Combat history should be persisted");
-        Assertions.assertEquals(100L, history.monsterAId, "monsterAId should match playerA's lead monster");
-        Assertions.assertEquals(200L, history.monsterBId, "monsterBId should match playerB's lead monster");
+            .statusCode(202)
+            .body("fightId", notNullValue())
+            .body("status", equalTo("PENDING_STAMINA"))
+            .body("message", containsString("stamina"));
     }
 
     @Test
     @Order(21)
+    void testStartFight_createsPendingCombatHistory() {
+        Integer fightId = given()
+            .header("Authorization", TOKEN)
+            .contentType(ContentType.JSON)
+            .body(Map.of("opponent", PLAYER_B))
+        .when()
+            .post("/fight/start")
+        .then()
+            .statusCode(202)
+            .extract()
+            .path("fightId");
+
+        // Verify the fight was persisted in PENDING_STAMINA status
+        CombatHistory fight = CombatHistory.findById(fightId.longValue());
+        Assertions.assertNotNull(fight, "Combat history should be persisted");
+        Assertions.assertEquals(PLAYER_A, fight.playerA);
+        Assertions.assertEquals(PLAYER_B, fight.playerB);
+        Assertions.assertEquals("PENDING_STAMINA", fight.status);
+        Assertions.assertNotNull(fight.seed, "Seed should be set");
+    }
+
+    @Test
+    @Order(22)
     void testStartFight_requiresAuth() {
         given()
             .contentType(ContentType.JSON)
@@ -285,7 +302,7 @@ class FightResourceTest {
     }
 
     @Test
-    @Order(22)
+    @Order(23)
     void testStartFight_cannotFightSelf() {
         given()
             .header("Authorization", TOKEN)
@@ -295,6 +312,77 @@ class FightResourceTest {
             .post("/fight/start")
         .then()
             .statusCode(400);
+    }
+
+    // ============================
+    // GET /fight/{id} Tests (poll endpoint)
+    // ============================
+
+    @Test
+    @Order(30)
+    void testGetFightStatus_returnsCompletedFight() {
+        Long fightId = seedSingleCombatHistory();
+
+        given()
+            .header("Authorization", TOKEN)
+        .when()
+            .get("/fight/" + fightId)
+        .then()
+            .statusCode(200)
+            .body("id", is(fightId.intValue()))
+            .body("status", equalTo("COMPLETED"))
+            .body("winner", notNullValue())
+            .body("playerA", is(PLAYER_A))
+            .body("playerB", is(PLAYER_B));
+    }
+
+    @Test
+    @Order(31)
+    void testGetFightStatus_returnsPendingFight() {
+        Long fightId = seedPendingFight();
+
+        given()
+            .header("Authorization", TOKEN)
+        .when()
+            .get("/fight/" + fightId)
+        .then()
+            .statusCode(200)
+            .body("id", is(fightId.intValue()))
+            .body("status", equalTo("PENDING_STAMINA"));
+    }
+
+    @Test
+    @Order(32)
+    void testGetFightStatus_returns404ForUnknown() {
+        given()
+            .header("Authorization", TOKEN)
+        .when()
+            .get("/fight/99999")
+        .then()
+            .statusCode(404);
+    }
+
+    @Test
+    @Order(33)
+    void testGetFightStatus_returns403ForOtherPlayersFight() {
+        Long fightId = seedOtherPlayerHistory();
+
+        given()
+            .header("Authorization", TOKEN)
+        .when()
+            .get("/fight/" + fightId)
+        .then()
+            .statusCode(403);
+    }
+
+    @Test
+    @Order(34)
+    void testGetFightStatus_requiresAuth() {
+        given()
+        .when()
+            .get("/fight/1")
+        .then()
+            .statusCode(401);
     }
 
     // ========================
@@ -307,6 +395,7 @@ class FightResourceTest {
         h1.playerA = PLAYER_A;
         h1.playerB = PLAYER_B;
         h1.winner = PLAYER_A;
+        h1.status = "COMPLETED";
         h1.seed = 42L;
         h1.events = "[]";
         h1.foughtAt = LocalDateTime.now().minusHours(1);
@@ -320,6 +409,7 @@ class FightResourceTest {
         h2.playerA = PLAYER_A;
         h2.playerB = "playerC";
         h2.winner = "playerC";
+        h2.status = "COMPLETED";
         h2.seed = 99L;
         h2.events = "[]";
         h2.foughtAt = LocalDateTime.now().minusMinutes(30);
@@ -336,6 +426,7 @@ class FightResourceTest {
         h.playerA = PLAYER_A;
         h.playerB = PLAYER_B;
         h.winner = PLAYER_A;
+        h.status = "COMPLETED";
         h.seed = 42L;
         h.events = "[]";
         h.foughtAt = LocalDateTime.now();
@@ -343,6 +434,21 @@ class FightResourceTest {
         h.playerBEloAfter = 1185;
         h.monsterAId = 100L;
         h.monsterBId = 200L;
+        h.persist();
+        return h.id;
+    }
+
+    /**
+     * Seeds a fight in PENDING_STAMINA status (not yet processed).
+     */
+    @Transactional
+    Long seedPendingFight() {
+        CombatHistory h = new CombatHistory();
+        h.playerA = PLAYER_A;
+        h.playerB = PLAYER_B;
+        h.status = "PENDING_STAMINA";
+        h.seed = 123L;
+        h.foughtAt = LocalDateTime.now();
         h.persist();
         return h.id;
     }
@@ -356,6 +462,7 @@ class FightResourceTest {
         h.playerA = "stranger1";
         h.playerB = "stranger2";
         h.winner = "stranger1";
+        h.status = "COMPLETED";
         h.seed = 777L;
         h.events = "[]";
         h.foughtAt = LocalDateTime.now();

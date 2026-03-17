@@ -1,8 +1,7 @@
 package fr.gatcha.fight;
 
 import fr.gatcha.common.client.AuthClient;
-import fr.gatcha.common.client.StaminaClient;
-import fr.gatcha.common.events.FightResultEvent;
+import fr.gatcha.common.events.StaminaConsumeRequest;
 import fr.gatcha.fight.client.MonsterClient;
 import fr.gatcha.fight.client.PlayerClient;
 import fr.gatcha.fight.engine.BattleEngine;
@@ -17,6 +16,7 @@ import org.eclipse.microprofile.reactive.messaging.Emitter;
 import org.eclipse.microprofile.rest.client.inject.RestClient;
 import org.jboss.logging.Logger;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -43,15 +43,13 @@ public class FightResource {
     MonsterClient monsterClient;
 
     @Inject
-    @RestClient
-    StaminaClient staminaClient;
-
-    @Inject
     BattleEngine battleEngine;
 
-    @Inject
+    @Channel("stamina-requests-out")
+    Emitter<StaminaConsumeRequest> staminaRequestEmitter;
+
     @Channel("fights-out")
-    Emitter<FightResultEvent> fightResultEmitter;
+    Emitter<fr.gatcha.common.events.FightResultEvent> fightResultEmitter;
 
     @GET
     @Path("/matchmaking")
@@ -72,7 +70,6 @@ public class FightResource {
                     .build();
         }
 
-        // todo: ameliorer la range et le système de choix d'adversaire VOIR être capable de choisir entre 3
         int minElo = me.elo - 200;
         int maxElo = me.elo + 200;
 
@@ -94,6 +91,11 @@ public class FightResource {
         return Response.ok(opponent).build();
     }
 
+    /**
+     * POST /fight/start — Initiate a fight (async).
+     * Creates a pending fight, emits stamina consume request via Kafka.
+     * Returns 202 Accepted with the fight ID for polling.
+     */
     @POST
     @Path("/start")
     @Transactional
@@ -110,145 +112,57 @@ public class FightResource {
 
         if (myUsername.equals(opponentName)) return Response.status(400).entity("Pas d'auto-attaque !").build();
 
-        // Consume stamina before proceeding
-        try {
-            staminaClient.consume(Map.of(
-                    "username", myUsername,
-                    "amount", STAMINA_COST,
-                    "reason", "FIGHT"
-            ));
-            LOG.info("Stamina consumed for fight: " + myUsername + " -" + STAMINA_COST);
-        } catch (Exception e) {
-            LOG.warn("Stamina check failed for fight: " + myUsername + ": " + e.getMessage());
-            return Response.status(409).entity(Map.of(
-                    "error", "Not enough stamina",
-                    "required", STAMINA_COST,
-                    "message", "You need " + STAMINA_COST + " stamina to start a fight!"
-            )).build();
-        }
+        // Create fight record in PENDING_STAMINA state
+        CombatHistory fight = new CombatHistory();
+        fight.playerA = myUsername;
+        fight.playerB = opponentName;
+        fight.status = "PENDING_STAMINA";
+        fight.foughtAt = LocalDateTime.now();
+        fight.seed = new Random().nextLong();
+        fight.persist();
 
-        List<Long> myTeamIds = playerClient.getTeam(myUsername);
-        List<Long> oppTeamIds = playerClient.getTeam(opponentName);
+        // Emit stamina consume request via Kafka
+        staminaRequestEmitter.send(new StaminaConsumeRequest(
+                myUsername, STAMINA_COST, "FIGHT", fight.id, "fight"));
 
-        if (myTeamIds.isEmpty() || oppTeamIds.isEmpty()) {
-            return Response.status(400).entity("Une des équipes est vide.").build();
-        }
+        LOG.info("Fight " + fight.id + " created: " + myUsername + " vs " + opponentName
+                + ", awaiting stamina approval");
 
-        var myMonsters = monsterClient.getBatch(myTeamIds);
-        var oppMonsters = monsterClient.getBatch(oppTeamIds);
-
-        long seed = new Random().nextLong();
-        var result = battleEngine.simulate(myUsername, myMonsters, opponentName, oppMonsters, seed);
-
-        updateElo(result.winner(), myUsername, opponentName);
-
-        // Persist combat history
-        CombatHistory history = new CombatHistory();
-        history.playerA = myUsername;
-        history.playerB = opponentName;
-        history.winner = result.winner();
-        history.seed = seed;
-        try {
-            history.events = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(result.events());
-        } catch (Exception e) {
-            LOG.error("Failed to serialize combat events", e);
-            history.events = "[]";
-        }
-        history.foughtAt = java.time.LocalDateTime.now();
-        
-        LeaderboardEntry postFightA = LeaderboardEntry.findById(myUsername);
-        LeaderboardEntry postFightB = LeaderboardEntry.findById(opponentName);
-        history.playerAEloAfter = postFightA != null ? postFightA.elo : 0;
-        history.playerBEloAfter = postFightB != null ? postFightB.elo : 0;
-        history.monsterAId = myTeamIds.get(0);
-        history.monsterBId = oppTeamIds.get(0);
-        history.persist();
-
-        /**
-         * XP Reward scales with opponent difficulty (based on Elo difference)
-         * - Beat weaker opponent (80% expected): ~80 XP
-         * - Beat equal opponent (50% expected): ~125 XP
-         * - Beat stronger opponent (20% expected): ~170 XP
-         */
-        LeaderboardEntry winnerEntry = LeaderboardEntry.findById(result.winner());
-        String loserName = result.winner().equals(myUsername) ? opponentName : myUsername;
-        LeaderboardEntry loserEntry = LeaderboardEntry.findById(loserName);
-        
-        double expectedWinChance = 1.0 / (1.0 + Math.pow(10, (loserEntry.elo - winnerEntry.elo) / 400.0));
-        double xpReward = 50.0 + (150.0 * (1.0 - expectedWinChance));
-        
-        List<Long> winnerTeamIds = result.winner().equals(myUsername) ? myTeamIds : oppTeamIds;
-        List<Long> loserTeamIds = result.winner().equals(myUsername) ? oppTeamIds : myTeamIds;
-        String loser = result.winner().equals(myUsername) ? opponentName : myUsername;
-
-        double loserXpReward = xpReward * 0.10;
-
-        FightResultEvent event = new FightResultEvent(
-                result.winner(),
-                winnerTeamIds,
-                xpReward,
-                loser,
-                loserTeamIds,
-                loserXpReward
-        );
-
-        fightResultEmitter.send(event);
-
-        return Response.ok(result).build();
+        return Response.accepted(Map.of(
+                "fightId", fight.id,
+                "status", "PENDING_STAMINA",
+                "message", "Combat lancé, en attente de stamina..."
+        )).build();
     }
 
     /**
-     * Updates Elo ratings for both players using the classical Elo formula.
-     * 
-     * The Elo system calculates expected win probability based on rating difference,
-     * then adjusts ratings based on actual vs expected performance.
-     * 
-     * @param winner Username of the winning player
-     * @param playerA First player's username
-     * @param playerB Second player's username
-     * 
-     * @see /services/fight-service/ELO_SYSTEM.md for detailed documentation
+     * GET /fight/{id} — Poll fight status.
+     * Returns the fight status and result when completed.
      */
-    private void updateElo(String winner, String playerA, String playerB) {
-        LeaderboardEntry lA = LeaderboardEntry.findOrCreate(playerA);
-        LeaderboardEntry lB = LeaderboardEntry.findOrCreate(playerB);
+    @GET
+    @Path("/{id}")
+    public Response getFightStatus(
+            @HeaderParam("Authorization") String token,
+            @PathParam("id") Long id) {
+        if (token == null) return Response.status(401).build();
 
-        /**
-         * K-factor: Controls rating volatility (how much ratings change per match)
-         * - Higher K = Faster rating changes (more volatile)
-         * - Lower K = Slower rating changes (more stable)
-         * 
-         * K=30 is chosen for active competitive play:
-         * - Responsive enough to reflect skill changes
-         * - Stable enough to prevent rating swings from lucky wins
-         * - Standard for most competitive games
-         */
-        int kFactor = 30;
-        
-        // Calculate expected scores (win probability) based on rating difference
-        // Formula: E_A = 1 / (1 + 10^((Elo_B - Elo_A) / 400))
-        double expectedA = 1.0 / (1.0 + Math.pow(10, (lB.elo - lA.elo) / 400.0));
-        double expectedB = 1.0 / (1.0 + Math.pow(10, (lA.elo - lB.elo) / 400.0));
-        
-        // Actual scores: 1 for win, 0 for loss
-        double scoreA = winner.equals(playerA) ? 1.0 : 0.0;
-        double scoreB = winner.equals(playerB) ? 1.0 : 0.0;
-        
-        // Update Elo: New_Elo = Old_Elo + K × (Actual - Expected)
-        lA.elo += (int) Math.round(kFactor * (scoreA - expectedA));
-        lB.elo += (int) Math.round(kFactor * (scoreB - expectedB));
-        
-        // Update win/loss counts
-        if (winner.equals(playerA)) {
-            lA.wins++;
-            lB.losses++;
-        } else {
-            lB.wins++;
-            lA.losses++;
+        String username;
+        try {
+            username = authClient.validate(Map.of("token", token)).get("username");
+        } catch (Exception e) {
+            return Response.status(401).build();
         }
-        
-        lA.persist();
-        lB.persist();
+
+        CombatHistory fight = CombatHistory.findById(id);
+        if (fight == null) {
+            return Response.status(404).entity("Fight not found").build();
+        }
+
+        if (!fight.playerA.equals(username) && !fight.playerB.equals(username)) {
+            return Response.status(403).entity("Not your fight").build();
+        }
+
+        return Response.ok(fight).build();
     }
 
     @GET
@@ -267,7 +181,7 @@ public class FightResource {
         }
         
         List<CombatHistory> history = CombatHistory.find(
-            "playerA = ?1 OR playerB = ?1 ORDER BY foughtAt DESC",
+            "(playerA = ?1 OR playerB = ?1) AND status = 'COMPLETED' ORDER BY foughtAt DESC",
             username
         ).page(0, limit).list();
         

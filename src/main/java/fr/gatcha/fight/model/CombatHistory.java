@@ -13,6 +13,16 @@ public class CombatHistory extends PanacheEntity {
     public String playerB;
     public String winner;
 
+    /**
+     * Status of the fight: PENDING_STAMINA, PROCESSING, COMPLETED, FAILED
+     */
+    public String status;
+
+    /**
+     * Reason for failure (if status is FAILED)
+     */
+    public String failureReason;
+
     @Column(length = 50000)
     public String events;
 
