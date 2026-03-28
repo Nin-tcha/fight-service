@@ -85,4 +85,14 @@ public class CombatEvent {
         e.message = actor + " skips turn (cooldowns)";
         return e;
     }
+
+    public static CombatEvent monsterEntered(int turn, String actor, String actorOwner) {
+        CombatEvent e = new CombatEvent();
+        e.type = "MONSTER_ENTERED";
+        e.turn = turn;
+        e.actor = actor;
+        e.actorOwner = actorOwner;
+        e.message = actor + " enters the battle!";
+        return e;
+    }
 }

@@ -15,41 +15,71 @@ public class BattleEngine {
         Random random = new Random(seed);
         List<CombatEvent> events = new ArrayList<>();
 
-        var monsterA = new Fighter(playerA, teamA.get(0));
-        var monsterB = new Fighter(playerB, teamB.get(0));
+        List<Fighter> fightersA = new ArrayList<>();
+        for (var m : teamA) fightersA.add(new Fighter(playerA, m));
+        List<Fighter> fightersB = new ArrayList<>();
+        for (var m : teamB) fightersB.add(new Fighter(playerB, m));
+
+        int indexA = 0;
+        int indexB = 0;
+        Fighter activeA = fightersA.get(indexA);
+        Fighter activeB = fightersB.get(indexB);
 
         int turn = 1;
         String winner = null;
 
-        while (monsterA.isAlive() && monsterB.isAlive() && turn < 100) {
+        while (turn < 100) {
             events.add(CombatEvent.turnStart(turn));
 
-            Fighter first = monsterA.speed >= monsterB.speed ? monsterA : monsterB;
-            Fighter second = first == monsterA ? monsterB : monsterA;
+            Fighter first = activeA.speed >= activeB.speed ? activeA : activeB;
+            Fighter second = first == activeA ? activeB : activeA;
 
             attack(first, second, events, turn, random);
+
             if (!second.isAlive()) {
-                winner = first.owner;
                 events.add(CombatEvent.ko(turn, second.name, second.owner));
-                break;
+                if (second == activeA) {
+                    indexA++;
+                    if (indexA >= fightersA.size()) { winner = playerB; break; }
+                    activeA = fightersA.get(indexA);
+                    events.add(CombatEvent.monsterEntered(turn, activeA.name, activeA.owner));
+                } else {
+                    indexB++;
+                    if (indexB >= fightersB.size()) { winner = playerA; break; }
+                    activeB = fightersB.get(indexB);
+                    events.add(CombatEvent.monsterEntered(turn, activeB.name, activeB.owner));
+                }
+                turn++;
+                continue;
             }
 
             attack(second, first, events, turn, random);
+
             if (!first.isAlive()) {
-                winner = second.owner;
                 events.add(CombatEvent.ko(turn, first.name, first.owner));
-                break;
+                if (first == activeA) {
+                    indexA++;
+                    if (indexA >= fightersA.size()) { winner = playerB; break; }
+                    activeA = fightersA.get(indexA);
+                    events.add(CombatEvent.monsterEntered(turn, activeA.name, activeA.owner));
+                } else {
+                    indexB++;
+                    if (indexB >= fightersB.size()) { winner = playerA; break; }
+                    activeB = fightersB.get(indexB);
+                    events.add(CombatEvent.monsterEntered(turn, activeB.name, activeB.owner));
+                }
             }
 
             turn++;
         }
 
         if (winner == null) {
-            winner = monsterA.currentHp >= monsterB.currentHp ? playerA : playerB;
+            int totalHpA = fightersA.stream().mapToInt(f -> Math.max(0, f.currentHp)).sum();
+            int totalHpB = fightersB.stream().mapToInt(f -> Math.max(0, f.currentHp)).sum();
+            winner = totalHpA >= totalHpB ? playerA : playerB;
         }
 
         events.add(CombatEvent.victory(winner));
-
         return new BattleResult(winner, events, seed);
     }
 
