@@ -231,8 +231,8 @@ public class FightResource {
         return Response.ok(Map.of(
             "original", history,
             "replay", result,
-            "teamA", monstersA,
-            "teamB", monstersB
+            "monsterA", monstersA.get(0),
+            "monsterB", monstersB.get(0)
         )).build();
     }
 
